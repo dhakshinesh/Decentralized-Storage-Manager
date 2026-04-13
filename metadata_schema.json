@@ -1,0 +1,49 @@
+{
+  "file_id": null,
+  "file_name": null,
+  "file_extension": null,
+  "owner_user_id": null,
+  "storage_pool_id": null,
+  "version": null,
+  "upload_timestamp": null,
+
+  "original_file_size": null,
+  "chunk_size": null,
+  "total_chunks": null,
+  "last_chunk_size": null,
+  "chunking_strategy": null,
+  "chunks": [],
+
+  "redundancy_scheme": null,
+  "replication_factor": null,
+  "parity_chunks": null,
+  "parity_map": null,
+  "recoverable_failures": null,
+  "redundancy": null,
+
+  "encryption_algorithm": null,
+  "encryption_key_id": null,
+  "file_hash": null,
+  "chunk_hash_algorithm": null,
+  "signature": null,
+
+  "lock_state": null,
+  "lock_owner": null,
+  "lock_timestamp": null,
+  "transaction_id": null,
+
+  "upload_state": null,
+  "uploaded_chunks": null,
+  "failed_chunks": null,
+  "last_sync_time": null,
+
+  "crc_map": null,
+  "hamming_bits": null,
+  "corruption_flag": null,
+  "recovery_attempts": null,
+
+  "access_list": null,
+  "last_accessed_by": null,
+  "last_access_time": null,
+  "operation_log": null
+}
