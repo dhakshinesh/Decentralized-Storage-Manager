@@ -85,6 +85,22 @@ async def main():
         server_url = sys.argv[1]
 
     state = State()
+    
+    # Auto-initialize from environment variables for automated testing workflow
+    test_user = os.environ.get("TEST_CLIENT_USERNAME")
+    test_base = os.environ.get("TEST_CLIENT_BASE_DIR")
+    test_dl = os.environ.get("TEST_CLIENT_DL_DIR")
+    
+    if test_user:
+        state.username = test_user
+    if test_base:
+        state.base_dir = os.path.abspath(os.path.expanduser(test_base))
+        os.makedirs(os.path.join(state.base_dir, "sent"), exist_ok=True)
+        os.makedirs(os.path.join(state.base_dir, "received"), exist_ok=True)
+    if test_dl:
+        state.download_dir = os.path.abspath(os.path.expanduser(test_dl))
+        os.makedirs(state.download_dir, exist_ok=True)
+
     sio = socketio.AsyncClient(
         request_timeout=60,
         websocket_extra_options={"max_msg_size": 200 * 1024 * 1024},
@@ -525,13 +541,20 @@ async def main():
                         "chunk_size": prepared.chunk_size,
                         "total_chunks": prepared.total_chunks,
                         "pool_size": prepared.pool_size,
+                        "is_raid6": prepared.is_raid6,
+                        "k_data": prepared.k_data,
+                        "m_total": prepared.m_total,
+                        "total_stripes": prepared.total_stripes,
+                        "is_encrypted": getattr(prepared, 'is_encrypted', False),
                         "chunk_map": [
                             {
                                 "index": c.index, 
                                 "byte_offset": c.byte_offset, 
                                 "size": c.size, 
                                 "target_sid": c.target_sid,
-                                "target_username": c.target_username
+                                "target_username": c.target_username,
+                                "stripe_id": c.stripe_id,
+                                "stripe_block_index": c.stripe_block_index
                             } for c in prepared.chunks
                         ]
                     },
@@ -643,6 +666,48 @@ async def main():
                     )
                 else:
                     print(f"\n[Client] File successfully distributed! ({prepared.total_chunks} chunk(s))")
+                    
+                    print("\n--- Distribution Insights ---")
+                    if getattr(prepared, 'is_raid6', False):
+                        total_size = prepared.size_bytes
+                        k_data = prepared.k_data
+                        m_total = prepared.m_total
+                        
+                        # Calculate space saving per user on average
+                        # User footprint is total_stripes * chunk_size
+                        user_footprint = prepared.total_stripes * prepared.chunk_size
+                        space_saved = total_size - user_footprint
+                        saved_pct = (space_saved / total_size * 100) if total_size > 0 else 0
+                        
+                        fault_tolerance = m_total - k_data
+                        
+                        print(f" • Architecture: RAID 6 (Erasure Coding)")
+                        print(f" • Minimum users required to reconstruct: {k_data}")
+                        print(f" • System fault tolerance: Can lose {fault_tolerance} users without data loss")
+                        if space_saved > 0:
+                            print(f" • Local space saved per user: {space_saved / (1024*1024):.2f} MB ({saved_pct:.1f}%)")
+                        print(f" • Total network footprint: {(prepared.total_chunks * prepared.chunk_size)/(1024*1024):.2f} MB")
+                    else:
+                        print(f" • Architecture: Standard Round-Robin Chunking (No redundancy)")
+                        print(f" • Minimum users required to reconstruct: {prepared.pool_size} (All chunks needed)")
+                        if prepared.pool_size > 1:
+                            avg_footprint = prepared.size_bytes / prepared.pool_size
+                            saved_pct = ((prepared.size_bytes - avg_footprint) / prepared.size_bytes * 100) if prepared.size_bytes > 0 else 0
+                            print(f" • Average local space saved per user: {(prepared.size_bytes - avg_footprint)/(1024*1024):.2f} MB ({saved_pct:.1f}%)")
+                    
+                    if getattr(prepared, 'is_encrypted', False):
+                        b64_key = base64.b64encode(prepared.encryption_key).decode('utf-8')
+                        print("\n==================================================")
+                        print(" 🔒 ZERO-KNOWLEDGE ENCRYPTION ACTIVE")
+                        print("==================================================")
+                        print("   The file has been AES-256-GCM encrypted.")
+                        print("   Keep this key to reconstruct the file:")
+                        print(f"   Key: \033[91m\033[1m{b64_key}\033[0m")
+                        print("   (Do not lose this key, it is NOT stored on the network!)")
+                        print("==================================================\n")
+                    
+                    print("-----------------------------\n")
+
                     _debug_log(
                         "H2",
                         "socket_test_client.py:send_file:success",
@@ -698,6 +763,26 @@ async def main():
                 file_id, meta = catalogue[sel - 1]
                 file_name = meta.get("file_name", "downloaded_file")
                 total_chunks = meta.get("total_chunks", 0)
+                is_raid6 = meta.get("is_raid6", False)
+                k_data = meta.get("k_data", 1)
+                m_total = meta.get("m_total", 1)
+                total_stripes = meta.get("total_stripes", 1)
+                original_size = meta.get("size_bytes", 0)
+                is_encrypted = meta.get("is_encrypted", False)
+                
+                aesgcm = None
+                if is_encrypted:
+                    try:
+                        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                        key_b64 = await ainput("\n[Client] Enter AES-256 Decryption Key for this file: ")
+                        key_bytes = base64.b64decode(key_b64.strip())
+                        if len(key_bytes) != 32:
+                            print("[Client] Invalid key length! AES-256 requires exactly a 32-byte key.")
+                            continue
+                        aesgcm = AESGCM(key_bytes)
+                    except Exception as e:
+                        print(f"[Client] Invalid key format: {e}")
+                        continue
                 
                 # Check for missing chunks locally
                 dir_path = os.path.join(received_root, file_id)
@@ -706,19 +791,37 @@ async def main():
                     chunk_path = os.path.join(dir_path, f"chunk_{i:06d}.bin")
                     if not os.path.exists(chunk_path):
                         missing_chunks.append(i)
+
+                chunks_to_fetch = []
+                if is_raid6:
+                    for s in range(total_stripes):
+                        stripe_available = []
+                        stripe_missing = []
+                        for b in range(m_total):
+                            chunk_idx = s * m_total + b
+                            if chunk_idx not in missing_chunks:
+                                stripe_available.append(b)
+                            else:
+                                stripe_missing.append(chunk_idx)
+                        if len(stripe_available) < k_data:
+                            # Fetch just enough to reconstruct the stripe
+                            needed = k_data - len(stripe_available)
+                            chunks_to_fetch.extend(stripe_missing[:needed])
+                else:
+                    chunks_to_fetch = missing_chunks
                 
                 # Set state so on_new_payload knows where to route incoming chunks for this file
                 state.active_download_file_id = file_id
                 temp_dir = os.path.join(str(state.download_dir), f"temp_download_{file_id}")
                 
                 try:
-                    if missing_chunks:
-                        print(f"[Client] Missing {len(missing_chunks)} chunks: {missing_chunks[:5]}...")
+                    if chunks_to_fetch:
+                        print(f"[Client] Missing required chunks. Need to fetch {len(chunks_to_fetch)} chunks: {chunks_to_fetch[:5]}...")
                         print("[Client] Requesting missing fragments from the network sequentially...")
                         
                         abort_reconstruction = False
-                        for i, c_idx in enumerate(missing_chunks):
-                            print(f"\r[Client] Requesting chunk {c_idx} from peers ({i+1}/{len(missing_chunks)})...", end="")
+                        for i, c_idx in enumerate(chunks_to_fetch):
+                            print(f"\r[Client] Requesting chunk {c_idx} from peers ({i+1}/{len(chunks_to_fetch)})...", end="")
                             sys.stdout.flush()
                             req_envelope = {
                                 "access_code": state.access_code,
@@ -756,23 +859,79 @@ async def main():
                     
                     # Reconstruct file
                     out_path = os.path.join(str(state.download_dir), file_name)
-                    print(f"[Client] Assembling {total_chunks} chunks into {out_path}...")
-                    try:
-                        with open(out_path, "wb") as out_f:
-                            for i in range(total_chunks):
-                                chunk_filename = f"chunk_{i:06d}.bin"
-                                
-                                # Check temp sandbox first (freshly downloaded pieces)
-                                temp_path = os.path.join(temp_dir, chunk_filename)
-                                archive_path = os.path.join(dir_path, chunk_filename)
-                                
-                                read_path = temp_path if os.path.exists(temp_path) else archive_path
-                                
-                                with open(read_path, "rb") as in_f:
-                                    out_f.write(in_f.read())
-                        print(f"[Client] Successfully reconstructed: {file_name}")
-                    except Exception as e:
-                        print(f"[Client] Failed to reconstruct file: {e}")
+                    
+                    if is_raid6:
+                        import zfec
+                        dec = zfec.Decoder(k_data, m_total)
+                        print(f"[Client] Decoding RAID 6 stripes into {out_path}...")
+                        try:
+                            bytes_written = 0
+                            with open(out_path, "wb") as out_f:
+                                for s in range(total_stripes):
+                                    blocks = []
+                                    indices = []
+                                    for b in range(m_total):
+                                        chunk_idx = s * m_total + b
+                                        chunk_filename = f"chunk_{chunk_idx:06d}.bin"
+                                        temp_path = os.path.join(temp_dir, chunk_filename)
+                                        archive_path = os.path.join(dir_path, chunk_filename)
+                                        read_path = temp_path if os.path.exists(temp_path) else archive_path
+                                        if os.path.exists(read_path):
+                                            with open(read_path, "rb") as in_f:
+                                                blocks.append(in_f.read())
+                                            indices.append(b)
+                                            if len(blocks) == k_data:
+                                                break
+                                    
+                                    if len(blocks) < k_data:
+                                        raise Exception(f"Not enough blocks locally for stripe {s}")
+                                    
+                                    data_blocks = dec.decode(blocks, indices)
+                                    
+                                    for data_b in data_blocks:
+                                        if aesgcm:
+                                            nonce = data_b[:12]
+                                            cipher_data = data_b[12:]
+                                            try:
+                                                data_b = aesgcm.decrypt(nonce, cipher_data, None)
+                                            except Exception as e:
+                                                raise Exception("Decryption failed. The key may be incorrect or data altered.")
+                                                
+                                        to_write = len(data_b)
+                                        if bytes_written + to_write > original_size:
+                                            to_write = original_size - bytes_written
+                                        if to_write > 0:
+                                            out_f.write(data_b[:to_write])
+                                            bytes_written += to_write
+                            print(f"[Client] Successfully reconstructed RAID 6 file: {file_name}")
+                        except Exception as e:
+                            print(f"[Client] Failed to reconstruct RAID 6 file: {e}")
+                    else:
+                        print(f"[Client] Assembling {total_chunks} chunks into {out_path}...")
+                        try:
+                            with open(out_path, "wb") as out_f:
+                                for i in range(total_chunks):
+                                    chunk_filename = f"chunk_{i:06d}.bin"
+                                    
+                                    # Check temp sandbox first (freshly downloaded pieces)
+                                    temp_path = os.path.join(temp_dir, chunk_filename)
+                                    archive_path = os.path.join(dir_path, chunk_filename)
+                                    
+                                    read_path = temp_path if os.path.exists(temp_path) else archive_path
+                                    
+                                    with open(read_path, "rb") as in_f:
+                                        data_b = in_f.read()
+                                        if aesgcm:
+                                            nonce = data_b[:12]
+                                            cipher_data = data_b[12:]
+                                            try:
+                                                data_b = aesgcm.decrypt(nonce, cipher_data, None)
+                                            except Exception as e:
+                                                raise Exception("Decryption failed. The key may be incorrect or data altered.")
+                                        out_f.write(data_b)
+                            print(f"[Client] Successfully reconstructed: {file_name}")
+                        except Exception as e:
+                            print(f"[Client] Failed to reconstruct file: {e}")
                 finally:
                     state.active_download_file_id = None
                     if os.path.exists(temp_dir):
